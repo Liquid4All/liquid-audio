@@ -116,8 +116,12 @@ class LFM2AudioModelOutput:
     audio_in_tokens: torch.Tensor
 
 
+# The audio code that ends a reply's audio; an end-of-audio frame carries it in every codebook.
+END_OF_AUDIO = 2048
+
+
 class LFM2AudioModel(nn.Module):
-    audio_vocab_size: ClassVar[int] = 2048 + 1  # Includes +1 for EOAudio
+    audio_vocab_size: ClassVar[int] = END_OF_AUDIO + 1
 
     def __init__(
         self,
@@ -265,8 +269,8 @@ class LFM2AudioModel(nn.Module):
                     top_k=audio_top_k,
                 )
 
-                if next_token[0] == 2048:
-                    next_token[:] = 2048
+                if next_token[0] == END_OF_AUDIO:
+                    next_token[:] = END_OF_AUDIO
                     current_modality = LFMModality.TEXT
 
                 yield next_token
@@ -339,8 +343,8 @@ class LFM2AudioModel(nn.Module):
                     current_modality = LFMModality.TEXT
                     modality_left = self.conf.interleaved_n_text
 
-                if next_token[0] == 2048:
-                    next_token[:] = 2048
+                if next_token[0] == END_OF_AUDIO:
+                    next_token[:] = END_OF_AUDIO
                     current_modality = LFMModality.TEXT
 
                 yield next_token
@@ -548,6 +552,17 @@ class LFM2AudioModel(nn.Module):
         top_k: int | None = None,
     ) -> torch.Tensor:
         greedy = temperature is None or temperature <= 0 or top_k == 1
+
+        def draw(logits: torch.Tensor) -> torch.Tensor:
+            if greedy:
+                return logits.argmax(keepdim=True)
+            assert isinstance(temperature, float) and temperature > 0
+            logits = logits / temperature
+            if top_k is not None:
+                min_score = torch.topk(logits, top_k).values[-1]
+                logits = torch.masked_fill(logits, logits < min_score, -float("inf"))
+            return torch.multinomial(logits.softmax(0), 1)
+
         depthformer_in = rearrange(self.depth_linear(embedding), "(C D) -> C D", C=self.codebooks, D=self.depthformer_dim)
         depthformer_token = torch.zeros_like(depthformer_in[0])
         cache = None
@@ -558,17 +573,13 @@ class LFM2AudioModel(nn.Module):
             depthformer_out, cache = self.depthformer.forward_cached(cur_depthformer_input[None, None, :], cache)
             depthformer_logits = self.depth_embeddings[i].get_logits(depthformer_out.squeeze())  # type: ignore[operator]
 
-            if greedy:
-                next_token = depthformer_logits.argmax(keepdim=True)
-            else:
-                assert isinstance(temperature, float) and temperature > 0
-                depthformer_logits /= temperature
-                if top_k is not None:
-                    min_score = torch.topk(depthformer_logits, top_k).values[-1]
-                    to_remove = depthformer_logits < min_score
-                    depthformer_logits = torch.masked_fill(depthformer_logits, to_remove, -float("inf"))
-                probs = depthformer_logits.softmax(0)
-                next_token = torch.multinomial(probs, 1)
+            next_token = draw(depthformer_logits)
+            if i > 0 and bool((next_token == END_OF_AUDIO) & (out_tokens[0] != END_OF_AUDIO)):
+                # A trained frame ends the audio in every codebook or in none, and codebook 0 has
+                # not: draw this code again without end-of-audio, which samples the masked
+                # distribution and leaves every other draw as it was.
+                depthformer_logits[END_OF_AUDIO] = -float("inf")
+                next_token = draw(depthformer_logits)
 
             out_tokens.append(next_token)
             depthformer_token = self.depth_embeddings[i](next_token).squeeze()
