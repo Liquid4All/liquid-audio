@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Generator
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -24,6 +25,10 @@ if TYPE_CHECKING:
     from transformers.models.lfm2.modeling_lfm2 import Lfm2HybridConvCache
 
 
+# Interleave schedule ids: ``fixed-<NT>-<NA>@1``, and ``first<F>-<NT>-<NA>@1`` whose first text block is F tokens.
+_SCHEDULE = re.compile(r"^(?:fixed|first(?P<first>[1-9]\d*))-(?P<n_text>[1-9]\d*)-(?P<n_audio>[1-9]\d*)@1$")
+
+
 class LFM2_HFConfig(TypedDict):
     pretrained_model_name_or_path: str
     revision: str
@@ -41,13 +46,57 @@ class LFM2AudioConfig:
     text_loss_multiplier: float = 1.0
     audio_loss_multiplier: float = 1.0
 
+    # Interleaved generation alternates blocks of text tokens and audio frames: the first text
+    # block of a turn holds interleaved_first_n_text tokens (interleaved_n_text when absent), the
+    # following ones interleaved_n_text, and each audio block interleaved_n_audio frames.
     interleaved_n_text: int
     interleaved_n_audio: int
+    interleaved_first_n_text: int | None = None
+    # The `<schedule>+<padding>` id of the policy the model was trained with, absent from
+    # checkpoints older than it. Its schedule must agree with the cadence above.
+    interleave_policy: str | None = None
 
     preprocessor: PreprocessorConfig
     encoder: ConformerEncoderConfig
     lfm: Lfm2Config
     depthformer: DepthformerConfig
+
+    def __post_init__(self) -> None:
+        if self.interleave_policy is None:
+            return
+        schedule = self.interleave_policy.partition("+")[0]
+        m = _SCHEDULE.match(schedule)
+        if m is None:
+            raise ValueError(f"unknown interleave schedule {schedule!r} in interleave_policy {self.interleave_policy!r}")
+        n_text = int(m["n_text"])
+        implied = (n_text, int(m["n_audio"]), int(m["first"] or n_text))
+        if implied != (self.interleaved_n_text, self.interleaved_n_audio, self.first_n_text):
+            raise ValueError(
+                f"interleave_policy {self.interleave_policy!r} sets text/audio/first text blocks of {implied}, "
+                f"the config {(self.interleaved_n_text, self.interleaved_n_audio, self.first_n_text)}"
+            )
+
+    @property
+    def first_n_text(self) -> int:
+        """Text tokens in the first block of a turn."""
+        return self.interleaved_n_text if self.interleaved_first_n_text is None else self.interleaved_first_n_text
+
+    @classmethod
+    def from_dict(cls, config: dict) -> Self:
+        """Build the config from a parsed ``config.json``."""
+        missing = [k for k in ("interleaved_n_text", "interleaved_n_audio") if k not in config]
+        if missing:
+            raise ValueError(
+                f"config.json lacks {', '.join(missing)}: the text/audio interleave cadence the model was "
+                "trained at, which interleaved generation must follow"
+            )
+        config = dict(config)
+        return cls(
+            lfm=Lfm2Config(**config.pop("lfm")),
+            encoder=ConformerEncoderConfig(**config.pop("encoder")),
+            depthformer=DepthformerConfig(**config.pop("depthformer")),
+            **config,
+        )
 
 
 @dataclass(kw_only=True)
@@ -144,14 +193,7 @@ class LFM2AudioModel(nn.Module):
         cache_path = get_model_dir(repo_id, revision=revision)
 
         with (cache_path / "config.json").open() as f:
-            config = json.load(f)
-
-        conf = LFM2AudioConfig(
-            lfm=Lfm2Config(**config.pop("lfm")),
-            encoder=ConformerEncoderConfig(**config.pop("encoder")),
-            depthformer=DepthformerConfig(**config.pop("depthformer")),
-            **config,
-        )
+            conf = LFM2AudioConfig.from_dict(json.load(f))
 
         if isinstance(device, str):
             device = torch.device(device)
@@ -254,7 +296,7 @@ class LFM2AudioModel(nn.Module):
         )
 
         current_modality: LFMModality = LFMModality.TEXT
-        modality_left: int = self.conf.interleaved_n_text
+        modality_left: int = self.conf.first_n_text
         cache: Lfm2HybridConvCache | None = None
 
         text_done: bool = False
