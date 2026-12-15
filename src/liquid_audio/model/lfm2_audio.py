@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Self, TypedDict
@@ -13,6 +13,7 @@ from einops import rearrange
 from torch import nn
 from transformers import Lfm2Config, Lfm2Model
 
+from liquid_audio.checksum import verify_model_dir_hashes
 from liquid_audio.data.types import LFM2AudioModelInput
 from liquid_audio.model.conformer.encoder import ConformerEncoder, ConformerEncoderConfig
 from liquid_audio.model.mlp import MLP
@@ -138,10 +139,13 @@ class LFM2AudioModel(nn.Module):
         repo_id: str | Path,
         *,
         revision: str | None = None,
+        expected_hashes: Mapping[str, str] | str | Path | None = None,
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str = "cuda",
     ) -> Self:
         cache_path = get_model_dir(repo_id, revision=revision)
+        if expected_hashes is not None:
+            verify_model_dir_hashes(cache_path, expected_hashes)
 
         with (cache_path / "config.json").open() as f:
             config = json.load(f)

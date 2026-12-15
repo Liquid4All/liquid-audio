@@ -9,6 +9,7 @@ import torchaudio
 from transformers import AutoTokenizer, Lfm2Config, PreTrainedTokenizer
 
 from liquid_audio import moshi
+from liquid_audio.checksum import verify_model_dir_hashes
 from liquid_audio.detokenizer import LFM2AudioDetokenizer
 from liquid_audio.model.conformer.processor import AudioToMelSpectrogramPreprocessor
 from liquid_audio.moshi.models.compression import MimiModel
@@ -58,9 +59,12 @@ class LFM2AudioProcessor:
         repo_id: str | Path,
         *,
         revision: str | None = None,
+        expected_hashes: Mapping[str, str] | str | Path | None = None,
         device: torch.device | str = "cuda",
     ) -> Self:
         cache_path = get_model_dir(repo_id, revision=revision)
+        if expected_hashes is not None:
+            verify_model_dir_hashes(cache_path, expected_hashes)
         with (cache_path / "config.json").open() as f:
             config = json.load(f)
 
